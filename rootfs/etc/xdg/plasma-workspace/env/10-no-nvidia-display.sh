@@ -24,12 +24,9 @@ done
 if [ -n "$kwin_cards" ]; then
     export KWIN_DRM_DEVICES="$kwin_cards"
 
-    vk=""
-    for f in /usr/share/vulkan/icd.d/*.json; do
-        case "${f##*/}" in nvidia*) continue ;; esac
-        vk="${vk:+$vk:}$f"
-    done
-    [ -n "$vk" ] && export VK_DRIVER_FILES="$vk"
+    # Filter Vulkan drivers by manifest name instead of listing absolute paths
+    # snaps see their own /usr, so host paths leave them with zero drivers ("Failed to create surface for any enabled backend")
+    export VK_LOADER_DRIVERS_DISABLE='*nvidia*'
 
     egl=""
     for f in /usr/share/glvnd/egl_vendor.d/*.json; do

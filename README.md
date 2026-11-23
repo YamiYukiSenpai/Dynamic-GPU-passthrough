@@ -13,7 +13,7 @@ Just a way to make my secondary RTX 4060 usable outside of being used by virtual
 
 ## How it works
 
-The 3 components here do the following:
+The components here do the following:
 
 * `/etc/modprobe.d/nvidia.conf` modprobe file disables NVIDIA's framebuffer console so that the console won't keep `nvidia_drm` in use, which would make the hook's `modprobe -r` fail. Bonus benefit: no blinking text cursor.
 * `/etc/libvirt/hooks/qemu.d/gpu-handoff`
@@ -31,9 +31,10 @@ The 3 components here do the following:
     > **Important:**
     > * Add the process name of your desktop environment, or anything else you deem very important, to `NEVER_KILL`.
     > * Edit `GPU_BUS`, `GPU_SLOT` & `GPU_ADDR`.  Those values are from my own setup.
-* `/etc/xdg/plasma-workspace/env/10-no-nvidia-display.sh` searches for any non-NVIDIA GPUs. If it finds one, it'll set the [`KWIN_DRM_DEVICES`][kwin] environment variable to those GPUs.  It also sets the environment variables [`VK_DRIVER_FILES`][vk], [`__EGL_VENDOR_LIBRARY_FILENAMES`][egl] and `__GLX_VENDOR_LIBRARY_NAME` so that desktop apps don't use the NVIDIA GPU either.
+* `/etc/xdg/plasma-workspace/env/10-no-nvidia-display.sh` searches for any non-NVIDIA GPUs. If it finds one, it'll set the [`KWIN_DRM_DEVICES`][kwin] environment variable to those GPUs.  It also sets the environment variables [`VK_LOADER_DRIVERS_DISABLE`][vk], [`__EGL_VENDOR_LIBRARY_FILENAMES`][egl] and `__GLX_VENDOR_LIBRARY_NAME` so that desktop apps don't use the NVIDIA GPU either.
+    * Vulkan drivers are excluded by name (`*nvidia*`) rather than listed by path with `VK_DRIVER_FILES`. Snaps have their own `/usr`, so host paths would leave them with no Vulkan driver at all and they'd fail to open a window.  This was discovered when Sonora wouldn't launch.
     * Zen Browser was snagging my NVIDIA GPU for video decoding because it was the first render node, so this points the VA-API/VDPAU drivers and `MOZ_DRM_DEVICE` at a non-NVIDIA GPU (it shows up as "RDD Process" in the hook's prompt).
-* `/var/lib/flatpak/overrides/global` does the same for Flatpak apps, since they can't see the host paths above. It points them at the sandbox's own Mesa files.
+* `/var/lib/flatpak/overrides/global` does the same for Flatpak apps, since they can't see the host's EGL paths above. It points them at the sandbox's own Mesa files. It also lists the sandbox's Vulkan drivers by path, so this works even on older runtimes that don't support `VK_LOADER_DRIVERS_DISABLE`.
 * `/usr/local/bin/nvidia-run` is a way to run an app on the NVIDIA card when you want to. It only affects that launch; everything else stays on the default GPU.
     ```sh
     nvidia-run <command>
