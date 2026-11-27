@@ -28,12 +28,21 @@ if [ -n "$kwin_cards" ]; then
     # snaps see their own /usr, so host paths leave them with zero drivers ("Failed to create surface for any enabled backend")
     export VK_LOADER_DRIVERS_DISABLE='*nvidia*'
 
-    egl=""
-    for f in /usr/share/glvnd/egl_vendor.d/*.json; do
-        case "${f##*/}" in *nvidia*) continue ;; esac
-        egl="${egl:+$egl:}$f"
-    done
-    [ -n "$egl" ] && export __EGL_VENDOR_LIBRARY_FILENAMES="$egl"
+    # EGL can't exclude by name, so build a per-session folder of the
+    # non-NVIDIA vendor files and point __EGL_VENDOR_LIBRARY_DIRS at it.
+    # Not __EGL_VENDOR_LIBRARY_FILENAMES: it overrides the folder that snap
+    # launchers set, and its host paths don't exist inside snaps ("No provider
+    # of eglGetPlatformDisplayEXT found").
+    if [ -n "$XDG_RUNTIME_DIR" ]; then
+        egl_dir="$XDG_RUNTIME_DIR/egl_vendor.d"
+        rm -rf "$egl_dir" && mkdir -p "$egl_dir"
+        for f in /usr/share/glvnd/egl_vendor.d/*.json; do
+            [ -e "$f" ] || continue
+            case "${f##*/}" in *nvidia*) continue ;; esac
+            ln -s "$f" "$egl_dir/"
+        done
+        export __EGL_VENDOR_LIBRARY_DIRS="$egl_dir"
+    fi
 
     export __GLX_VENDOR_LIBRARY_NAME=mesa
 
