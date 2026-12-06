@@ -10,10 +10,14 @@ LOCK="/run/gpu-secondary.owner"
 STOPPED="/run/gpu-secondary.stopped"      # host services/containers we stopped, restarted on release
 HOST_SERVICES=""                     # systemd units using the NVIDIA GPU, e.g. "ollama" (only stopped if running)
 HOST_CONTAINERS=""                   # docker containers using the NVIDIA GPU (only stopped if running)
-AUTO_KILL="nvidia-smi nvtop"         # GPU monitors - closed without asking
+AUTO_KILL="nvidia-smi nvtop org_kde_powerdevil"   # GPU monitors + powerdevil (DDC on the card's I2C buses) - closed without asking
+RESTART_USER_UNITS="plasma-powerdevil.service"     # user units restarted on release if AUTO_KILL closed them
+# KWin holds the card while it drives monitors on it; release_from_compositor makes it let go first.
+# If one of these still has the card after that, the VM doesn't start.
 NEVER_KILL="kwin_wayland Xwayland plasmashell plasma-login-manager systemd systemd-logind"
 PROMPT_SECS=30                       # how long the desktop prompt waits for an answer
 WAIT_SECS=10                         # grace period after SIGTERM before SIGKILL
+RELEASE_SECS=10                      # how long to wait for KWin to let go of the card
 
 log()  { logger -t gpu-handoff "[$VM] $*"; }
 fail() { log "$*"; echo "$*" >&2; restore_host; exit 1; }
@@ -22,14 +26,65 @@ restore_host() {
     # Also covers a start that failed halfway through unloading
     modprobe nvidia_drm
     modprobe nvidia_uvm
-    refresh_cdi
+    refresh_cdi                          # includes udevadm settle, so the card's DRM nodes exist
+    [[ -n $NEEDS_READD ]] && readd_to_compositor
     systemctl is-enabled -q nvidia-persistenced 2>/dev/null && systemctl start --no-block nvidia-persistenced
     [[ -f $STOPPED ]] || return 0
-    local svcs ctrs
-    { read -r svcs; read -r ctrs; } < "$STOPPED"
+    local svcs ctrs units
+    { read -r svcs; read -r ctrs; read -r units; } < "$STOPPED"
     rm -f "$STOPPED"
     [[ -n $svcs ]] && systemctl start --no-block $svcs
     [[ -n $ctrs ]] && docker start $ctrs >/dev/null 2>&1 &
+    [[ -n $units ]] && user_systemctl start --no-block $units
+}
+
+# The active graphical session's user, or fails if there's none
+session_user() {
+    local sid
+    while read -r sid _; do
+        [[ $(loginctl show-session "$sid" -p Active --value) == yes ]] || continue
+        [[ $(loginctl show-session "$sid" -p Type --value) == @(wayland|x11) ]] || continue
+        loginctl show-session "$sid" -p Name --value; return 0
+    done < <(loginctl list-sessions --no-legend 2>/dev/null)
+    return 1
+}
+
+# Run a command as the desktop user, with their session bus
+as_session_user() {
+    local user uid
+    user=$(session_user) || return 1
+    uid=$(id -u "$user")
+    runuser -u "$user" -- env DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" XDG_RUNTIME_DIR="/run/user/$uid" "$@"
+}
+
+user_systemctl() { as_session_user systemctl --user "$@" || log "couldn't run: systemctl --user $*"; }
+
+# The card's DRM device nodes (cardN / renderDN)
+drm_nodes() { local n; for n in /sys/bus/pci/devices/$GPU_ADDR/drm/card*; do echo "/dev/dri/${n##*/}"; done; }
+
+# Make KWin drop the card (and the monitors on it) via a fake udev "remove" event, then wait until
+# no NEVER_KILL process holds it. If one still does, free_gpu fails with a clear message.
+release_from_compositor() {
+    local n p held i
+    for n in $(drm_nodes); do
+        log "asking the compositor to release $n"
+        udevadm trigger --action=remove "$n"
+        NEEDS_READD=1                    # cleared once the driver unloads (its reload sends a real "add")
+    done
+    for ((i=0; i<RELEASE_SECS; i++)); do
+        held=""
+        for p in $(gpu_pids); do pid_in "$p" "$NEVER_KILL" && held+="$p "; done
+        [[ -z $held ]] && return 0
+        sleep 1
+    done
+    log "still held after ${RELEASE_SECS}s by: $(pid_names "$held")"
+}
+
+# Hand the card back to KWin, for a start that was cancelled or failed after release_from_compositor
+# but before the driver was unloaded. (Reloading the driver sends a real "add" by itself.)
+readd_to_compositor() {
+    local n
+    for n in $(drm_nodes); do udevadm trigger --action=add "$n"; done
 }
 
 # The card's /dev/dri/cardN number can change when nvidia_drm reloads, and the CDI spec
@@ -47,11 +102,12 @@ refresh_cdi() {
     done
 }
 
-# Stop services ($1) and containers ($2), adding them to $STOPPED so restore_host restarts them
+# Stop services ($1) and containers ($2), adding them to $STOPPED so restore_host restarts them.
+# User units ($3) are only remembered - they're closed by kill_and_wait.
 stop_and_remember() {
-    local svcs="" ctrs=""
-    [[ -f $STOPPED ]] && { read -r svcs; read -r ctrs; } < "$STOPPED"
-    printf '%s\n%s\n' "$(xargs <<<"$svcs $1")" "$(xargs <<<"$ctrs $2")" > "$STOPPED"
+    local svcs="" ctrs="" units=""
+    [[ -f $STOPPED ]] && { read -r svcs; read -r ctrs; read -r units; } < "$STOPPED"
+    printf '%s\n%s\n%s\n' "$(xargs <<<"$svcs $1")" "$(xargs <<<"$ctrs $2")" "$(xargs <<<"$units $3")" > "$STOPPED"
     [[ -n $1 ]] && systemctl stop $1
     [[ -n $2 ]] && docker stop $2 >/dev/null 2>&1
 }
@@ -67,13 +123,18 @@ stop_host_users() {
     systemctl stop nvidia-persistenced 2>/dev/null
 }
 
-# PIDs with the NVIDIA GPU open: /dev/nvidia* plus the card's own /dev/dri nodes.
-# Matches /proc/*/fd link targets by path rather than inode (fuser), so processes
-# in containers - which open their own mknod'd copies of the nodes - are found too.
+# PIDs with the NVIDIA GPU open: /dev/nvidia*, the card's own /dev/dri nodes, and its
+# I2C buses (DDC to its monitors, e.g. powerdevil's brightness control - these keep the
+# nvidia module in use too). Matches /proc/*/fd link targets by path rather than inode
+# (fuser), so processes in containers - which open their own mknod'd copies of the
+# nodes - are found too.
 gpu_pids() {
     local match=(-lname '/dev/nvidia*') n
-    for n in /sys/bus/pci/devices/$GPU_ADDR/drm/*; do
-        match+=(-o -lname "/dev/dri/${n##*/}")
+    for n in /sys/bus/pci/devices/$GPU_ADDR/drm/* /sys/bus/pci/devices/$GPU_ADDR/i2c-*/i2c-dev/i2c-*; do
+        case $n in
+            */i2c-dev/*) match+=(-o -lname "/dev/${n##*/}") ;;
+            *)           match+=(-o -lname "/dev/dri/${n##*/}") ;;
+        esac
     done
     find /proc/[0-9]*/fd -mindepth 1 \( "${match[@]}" \) 2>/dev/null | cut -d/ -f3 | sort -un | xargs
 }
@@ -112,13 +173,8 @@ unload_nvidia() {
 # Ask the logged-in desktop user via a notification; prints "kill", "cancel", or nothing (no answer).
 # Fails if there's nobody to ask.
 ask_user() {
-    local sid user="" uid ans
-    while read -r sid _; do
-        [[ $(loginctl show-session "$sid" -p Active --value) == yes ]] || continue
-        [[ $(loginctl show-session "$sid" -p Type --value) == @(wayland|x11) ]] || continue
-        user=$(loginctl show-session "$sid" -p Name --value); break
-    done < <(loginctl list-sessions --no-legend 2>/dev/null)
-    [[ -n $user ]] || { log "no active graphical session to ask"; return 1; }
+    local user uid ans
+    user=$(session_user) || { log "no active graphical session to ask"; return 1; }
     command -v notify-send >/dev/null || { log "notify-send not installed, can't ask"; return 1; }
     uid=$(id -u "$user")
     ans=$(timeout -k 2 "$PROMPT_SECS" runuser -u "$user" -- env \
@@ -151,6 +207,8 @@ free_gpu() {
     for p in $pids; do pid_in "$p" "$AUTO_KILL" && mon+="$p "; done
     if [[ -n $mon ]]; then
         log "closing GPU monitors: $(pid_names "$mon")"
+        # powerdevil is part of the session - bring it back once the VM is done
+        for p in $mon; do pid_in "$p" org_kde_powerdevil && stop_and_remember "" "" "$RESTART_USER_UNITS"; done
         kill_and_wait "$mon"
         pids=$(gpu_pids); [[ -z $pids ]] && return 0
     fi
@@ -197,12 +255,14 @@ case "$OP/$SUB" in
     stop_host_users
 
     if lsmod | grep -q '^nvidia '; then
+        release_from_compositor
         for i in 1 2 3; do
             free_gpu
             unload_nvidia && break
             sleep 1
         done
         lsmod | grep -q '^nvidia ' && fail "Couldn't unload the NVIDIA driver - $UNLOAD_ERR"
+        NEEDS_READD=""
     fi
 
     echo "$VM" > "$LOCK"
