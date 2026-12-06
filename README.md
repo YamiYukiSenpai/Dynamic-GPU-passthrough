@@ -36,7 +36,8 @@ The components here do the following:
 * `/etc/xdg/plasma-workspace/env/10-nvidia-display-only.sh` searches for any non-NVIDIA GPUs. If it finds one, it'll set the [`KWIN_DRM_DEVICES`][kwin] environment variable to those GPUs first, followed by the NVIDIA GPUs.
     * KWin renders the desktop on the first GPU in the list, and only uses the NVIDIA GPU to show it on monitors plugged into that card. So a monitor plugged into the NVIDIA GPU works on the desktop and in the VM with one cable. While a VM has the card, that monitor shows the VM and the desktop keeps the other monitors.
     * The non-NVIDIA GPU has to come first: KWin quits if its primary GPU disappears.
-    * The GPUs are listed by their `/dev/dri/by-path/` links rather than `/dev/dri/cardN`, because the NVIDIA card's number can change when the driver reloads after a VM, and KWin wouldn't recognize the new number.
+    * The NVIDIA card's number can change when its driver reloads after a VM (e.g. `card1` → `card0`), and KWin only takes back a card whose path is listed. So every `/dev/dri/cardN` that isn't a non-NVIDIA card is listed; numbers that don't exist yet are skipped.
+    * Only plain `/dev/dri/cardN` paths work, not `/dev/dri/by-path/` links: KWin stores each card's handle under the path it was given, but looks it up by `/dev/dri/cardN` when the card is removed, so a card listed by another path is never released.
 
   It also sets the environment variables [`VK_LOADER_DRIVERS_DISABLE`][vk], [`__EGL_VENDOR_LIBRARY_DIRS`][egl] and `__GLX_VENDOR_LIBRARY_NAME` so that desktop apps don't use the NVIDIA GPU either.
     * Vulkan drivers are excluded by name (`*nvidia*`) rather than listed by path with `VK_DRIVER_FILES`. Snaps have their own `/usr`, so host paths would leave them with no Vulkan driver at all and they'd fail to open a window.  This was discovered when Sonora wouldn't launch.

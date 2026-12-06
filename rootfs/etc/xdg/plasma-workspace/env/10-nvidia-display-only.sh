@@ -4,10 +4,9 @@
 # frames are rendered on the primary GPU). The libvirt hook makes KWin let go of
 # it before a VM takes the card, so it stays free for CUDA / VM passthrough.
 
-# by-path links, not /dev/dri/cardN: KWin resolves them on every udev event, so the
-# NVIDIA card is still recognized when it comes back from a VM with a new cardN.
-# The list is ':'-separated, so the colons in PCI addresses are escaped as '\:'.
-kwin_path() { printf '/dev/dri/by-path/pci-%s-card' "$(printf '%s' "$1" | sed 's/:/\\:/g')"; }
+# Plain /dev/dri/cardN paths only - no /dev/dri/by-path links. KWin keeps each card's
+# handle under the exact path given here, but on a udev "remove" it looks it up by the
+# device's own /dev/dri/cardN name, so a card listed by any other path is never closed.
 
 kwin_cards=""
 render_node=""
@@ -19,7 +18,7 @@ for card in /sys/class/drm/card[0-9]*; do
     [ "$vendor" = "0x10de" ] && continue   # NVIDIA
     addr="$(basename "$(readlink -f "$card/device")")"
     case "$addr" in *:*) ;; *) continue ;; esac          # skip non-PCI (simpledrm)
-    kwin_cards="${kwin_cards:+$kwin_cards:}$(kwin_path "$addr")"
+    kwin_cards="${kwin_cards:+$kwin_cards:}/dev/dri/${card##*/}"
 
     # First non-NVIDIA render node, for video decoding
     if [ -z "$render_node" ]; then
@@ -32,13 +31,20 @@ done
 # Only restrict if a non-NVIDIA GPU exists - otherwise keep a usable desktop
 if [ -n "$kwin_cards" ]; then
     # NVIDIA cards go after the rest: KWin's primary GPU is the first entry, and KWin
-    # quits if its primary GPU is removed. Taken from the PCI bus rather than DRM, so
-    # they're listed even if the driver is unloaded (a VM has the card) at login.
-    for dev in /sys/bus/pci/devices/*; do
-        [ "$(cat "$dev/vendor" 2>/dev/null)" = "0x10de" ] || continue
-        case "$(cat "$dev/class" 2>/dev/null)" in 0x03*) ;; *) continue ;; esac   # display controllers only
-        kwin_cards="$kwin_cards:$(kwin_path "${dev##*/}")"
-    done
+    # quits if its primary GPU is removed. The NVIDIA card's number changes when its
+    # driver reloads after a VM (card1 -> card0), and KWin only takes back a card whose
+    # path is listed - so list every cardN that isn't a non-NVIDIA card. Numbers that
+    # don't exist at login are skipped by KWin; the card is picked up when it appears.
+    if grep -qs '^0x10de$' /sys/bus/pci/devices/*/vendor; then
+        n=0
+        while [ $n -le 15 ]; do
+            c="/sys/class/drm/card$n"
+            if [ ! -e "$c" ] || [ "$(cat "$c/device/vendor" 2>/dev/null)" = "0x10de" ]; then
+                kwin_cards="$kwin_cards:/dev/dri/card$n"
+            fi
+            n=$((n + 1))
+        done
+    fi
     export KWIN_DRM_DEVICES="$kwin_cards"
 
     # Filter Vulkan drivers by manifest name instead of listing absolute paths
