@@ -24,6 +24,8 @@ The components here do the following:
         * For anything else, a notification asks you what to do, with a 30 second countdown (`PROMPT_SECS`):
             * **Close them:** Docker containers and system services are stopped cleanly (and restarted after the VM shuts down); other processes are killed.
             * **Cancel** (or no answer): nothing is touched, and the VM doesn't start. virt-manager shows the reason at the end of its error message, e.g. "It was decided to let the NVIDIA GPU stay on the host (in use by: container comfyui-cu130)".
+    * Before any of that, it makes KWin let go of the NVIDIA GPU (and the monitors plugged into it) by sending a fake udev `remove` event for the card. If KWin still has it open after `RELEASE_SECS`, the VM doesn't start. If the start is cancelled or fails afterwards, a fake `add` event gives the monitors back to the desktop.
+    * Processes using the card's I²C buses are counted as GPU users too, since they keep the driver loaded. On Plasma that's powerdevil (DDC brightness control for monitors on the NVIDIA GPU); it's in `AUTO_KILL` and its user service is restarted after the VM shuts down.
     * Once nothing is holding the NVIDIA GPU, it'll unload the NVIDIA modules.  If one won't unload, the error says which one and how many users it still has.
     * After the VM shuts down (or if it fails to start), it reloads the driver, rebinds the card, and restarts whatever it stopped.
         * Before restarting containers, it regenerates Docker's CDI spec (via the Docker snap's `nvidia-container-toolkit` service, or `nvidia-ctk`), since the card's `/dev/dri/cardN` number can change when the driver reloads.
@@ -31,7 +33,12 @@ The components here do the following:
     > **Important:**
     > * Add the process name of your desktop environment, or anything else you deem very important, to `NEVER_KILL`.
     > * Edit `GPU_BUS`, `GPU_SLOT` & `GPU_ADDR`.  Those values are from my own setup.
-* `/etc/xdg/plasma-workspace/env/10-no-nvidia-display.sh` searches for any non-NVIDIA GPUs. If it finds one, it'll set the [`KWIN_DRM_DEVICES`][kwin] environment variable to those GPUs.  It also sets the environment variables [`VK_LOADER_DRIVERS_DISABLE`][vk], [`__EGL_VENDOR_LIBRARY_DIRS`][egl] and `__GLX_VENDOR_LIBRARY_NAME` so that desktop apps don't use the NVIDIA GPU either.
+* `/etc/xdg/plasma-workspace/env/10-nvidia-display-only.sh` searches for any non-NVIDIA GPUs. If it finds one, it'll set the [`KWIN_DRM_DEVICES`][kwin] environment variable to those GPUs first, followed by the NVIDIA GPUs.
+    * KWin renders the desktop on the first GPU in the list, and only uses the NVIDIA GPU to show it on monitors plugged into that card. So a monitor plugged into the NVIDIA GPU works on the desktop and in the VM with one cable. While a VM has the card, that monitor shows the VM and the desktop keeps the other monitors.
+    * The non-NVIDIA GPU has to come first: KWin quits if its primary GPU disappears.
+    * The GPUs are listed by their `/dev/dri/by-path/` links rather than `/dev/dri/cardN`, because the NVIDIA card's number can change when the driver reloads after a VM, and KWin wouldn't recognize the new number.
+
+  It also sets the environment variables [`VK_LOADER_DRIVERS_DISABLE`][vk], [`__EGL_VENDOR_LIBRARY_DIRS`][egl] and `__GLX_VENDOR_LIBRARY_NAME` so that desktop apps don't use the NVIDIA GPU either.
     * Vulkan drivers are excluded by name (`*nvidia*`) rather than listed by path with `VK_DRIVER_FILES`. Snaps have their own `/usr`, so host paths would leave them with no Vulkan driver at all and they'd fail to open a window.  This was discovered when Sonora wouldn't launch.
     * EGL can't exclude by name, so the script links the non-NVIDIA EGL vendor files into `$XDG_RUNTIME_DIR/egl_vendor.d` and points `__EGL_VENDOR_LIBRARY_DIRS` there. It doesn't use `__EGL_VENDOR_LIBRARY_FILENAMES`, because that overrides the folder snap launchers set up, and its host paths don't exist inside snaps.  This was discovered when Moonfin wouldn't launch.
     * Zen Browser was snagging my NVIDIA GPU for video decoding because it was the first render node, so this points the VA-API/VDPAU drivers and `MOZ_DRM_DEVICE` at a non-NVIDIA GPU (it shows up as "RDD Process" in the hook's prompt).
@@ -54,7 +61,7 @@ The directory structure in `rootfs/` mirrors `/`.
     > **Warning:** If you already have your own `nvidia.conf` in `/etc/modprobe.d` or a system-wide Flatpak override in `/var/lib/flatpak/overrides/global`, the command below will overwrite it. Back it up first, then copy your old settings from the backup into the new file.
     ```sh
     sudo cp -r rootfs/* /
-    sudo chmod +x /etc/xdg/plasma-workspace/env/10-no-nvidia-display.sh
+    sudo chmod +x /etc/xdg/plasma-workspace/env/10-nvidia-display-only.sh
     sudo chmod +x /etc/libvirt/hooks/qemu.d/gpu-handoff
     sudo chmod +x /usr/local/bin/nvidia-run
     ```
@@ -76,6 +83,7 @@ The directory structure in `rootfs/` mirrors `/`.
     sudo systemctl restart libvirtd
     ```
 5. If you only updated the Plasma script or the Flatpak override, log out and log back in.
+6. A monitor that was plugged into both GPUs only needs the NVIDIA cable now. Unplug the other one, then arrange the monitor in System Settings → Display Configuration.
 
 ## TODO
 * LXD/LXC support: processes in LXD containers using the NVIDIA GPU are detected, but "Close them" kills them instead of stopping the container, and the container isn't restarted afterwards.  The hook should recognize the `lxc.payload.<name>` cgroup, stop the container with `lxc stop <name>`, and run `lxc start <name>` after the VM shuts down.
