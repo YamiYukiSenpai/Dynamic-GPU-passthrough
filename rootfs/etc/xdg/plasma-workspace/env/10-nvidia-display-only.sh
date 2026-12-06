@@ -1,6 +1,13 @@
 # Sourced by Plasma before KWin starts.
-# Desktop output + desktop apps: non-NVIDIA GPUs only.
-# NVIDIA GPUs stay free for CUDA / VM passthrough.
+# Desktop rendering + desktop apps: non-NVIDIA GPUs only.
+# KWin may also light up monitors plugged into the NVIDIA GPU (scanout only, the
+# frames are rendered on the primary GPU). The libvirt hook makes KWin let go of
+# it before a VM takes the card, so it stays free for CUDA / VM passthrough.
+
+# by-path links, not /dev/dri/cardN: KWin resolves them on every udev event, so the
+# NVIDIA card is still recognized when it comes back from a VM with a new cardN.
+# The list is ':'-separated, so the colons in PCI addresses are escaped as '\:'.
+kwin_path() { printf '/dev/dri/by-path/pci-%s-card' "$(printf '%s' "$1" | sed 's/:/\\:/g')"; }
 
 kwin_cards=""
 render_node=""
@@ -10,7 +17,9 @@ for card in /sys/class/drm/card[0-9]*; do
     [ -r "$card/device/vendor" ] || continue
     vendor="$(cat "$card/device/vendor")"
     [ "$vendor" = "0x10de" ] && continue   # NVIDIA
-    kwin_cards="${kwin_cards:+$kwin_cards:}/dev/dri/${card##*/}"
+    addr="$(basename "$(readlink -f "$card/device")")"
+    case "$addr" in *:*) ;; *) continue ;; esac          # skip non-PCI (simpledrm)
+    kwin_cards="${kwin_cards:+$kwin_cards:}$(kwin_path "$addr")"
 
     # First non-NVIDIA render node, for video decoding
     if [ -z "$render_node" ]; then
@@ -22,6 +31,14 @@ done
 
 # Only restrict if a non-NVIDIA GPU exists - otherwise keep a usable desktop
 if [ -n "$kwin_cards" ]; then
+    # NVIDIA cards go after the rest: KWin's primary GPU is the first entry, and KWin
+    # quits if its primary GPU is removed. Taken from the PCI bus rather than DRM, so
+    # they're listed even if the driver is unloaded (a VM has the card) at login.
+    for dev in /sys/bus/pci/devices/*; do
+        [ "$(cat "$dev/vendor" 2>/dev/null)" = "0x10de" ] || continue
+        case "$(cat "$dev/class" 2>/dev/null)" in 0x03*) ;; *) continue ;; esac   # display controllers only
+        kwin_cards="$kwin_cards:$(kwin_path "${dev##*/}")"
+    done
     export KWIN_DRM_DEVICES="$kwin_cards"
 
     # Filter Vulkan drivers by manifest name instead of listing absolute paths

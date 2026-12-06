@@ -1,6 +1,6 @@
 #!/bin/sh
 # Run a program on the NVIDIA GPU, undoing the defaults set by
-# /etc/xdg/plasma-workspace/env/10-no-nvidia-display.sh
+# /etc/xdg/plasma-workspace/env/10-nvidia-display-only.sh
 #   nvidia-run <command> [args...]
 #   nvidia-run flatpak run <app id> [args...]
 
